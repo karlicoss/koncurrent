@@ -77,8 +77,15 @@ class _SharedExecutor(Executor):
 
     def __init__(self, inner: Executor) -> None:
         self._inner = inner
+
+    @property
+    def _max_workers(self) -> int | None:
         # same attribute as stdlib executors, so default_buffersize() works like for any other pool
-        self._max_workers: int | None = getattr(inner, '_max_workers', None)
+        # inside a worker, submit() runs inline like SynchronousExecutor, so report 0 workers there too
+        if _in_worker.get():
+            return 0
+        workers: int | None = getattr(self._inner, '_max_workers', None)
+        return workers
 
     @override
     def submit[**P, R](self, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> Future[R]:
