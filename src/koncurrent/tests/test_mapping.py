@@ -2,11 +2,11 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import Executor, Future, ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import suppress
-from typing import override
+from typing import Any, override
 
 import pytest
 
-from koncurrent import SynchronousExecutor, default_buffersize, default_executor, map_results
+from koncurrent import BufferSize, SynchronousExecutor, default_buffersize, default_executor, map_results
 
 from .common import results, use_thread_pool
 
@@ -66,10 +66,13 @@ def test_results_in_input_order() -> None:
 
 
 @pytest.mark.parametrize('kind', ['default', 'synchronous'])
-def test_serial_doesnt_run_ahead(kind: str) -> None:
+@pytest.mark.parametrize('buffersize', ['auto', None, 'unbounded', 10])
+def test_serial_doesnt_run_ahead(kind: str, buffersize: BufferSize) -> None:
     """
-    When running serially, an item only runs once the consumer asks for its result, so nothing is computed ahead.
-    That keeps memory as low as a plain loop, e.g. only one parsed file at a time.
+    When running serially, an item only runs once the consumer asks for its result, so nothing is computed ahead,
+      even with a large or unbounded buffersize.
+    That keeps memory as low as a plain loop, e.g. only one parsed file at a time,
+      and avoids wasted work when the consumer stops early.
     Native Executor.map(buffersize=1) would already have run the next item:
       https://github.com/python/cpython/issues/131466
     """
@@ -79,7 +82,7 @@ def test_serial_doesnt_run_ahead(kind: str) -> None:
         calls.append(x)
         return x
 
-    it = map_results(work, range(100), executor=_make_executor(kind))
+    it = map_results(work, range(100), executor=_make_executor(kind), buffersize=buffersize)
     assert calls == []  # nothing runs until iteration starts
     for i in range(3):
         assert next(it) == i
@@ -96,8 +99,8 @@ class _CountingExecutor(ThreadPoolExecutor):
         return super().submit(fn, *args, **kwargs)
 
 
-@pytest.mark.parametrize(('buffersize', 'expected'), [pytest.param(None, 4, id='default'), (3, 3)])
-def test_read_ahead_is_bounded(buffersize: int | None, expected: int) -> None:
+@pytest.mark.parametrize(('buffersize', 'expected'), [('auto', 4), (3, 3)])
+def test_read_ahead_is_bounded(buffersize: BufferSize, expected: int) -> None:
     """
     Never more than buffersize items are submitted ahead of the consumer, which defaults to twice the number of workers.
     Native Executor.map(buffersize=...) would have submitted one more: https://github.com/python/cpython/issues/131466
@@ -107,6 +110,56 @@ def test_read_ahead_is_bounded(buffersize: int | None, expected: int) -> None:
         assert next(it) == '0'
         assert executor.submitted == expected
         it.close()
+
+
+@pytest.mark.parametrize('buffersize', [None, 'unbounded'])
+def test_unbounded_buffersize(buffersize: BufferSize) -> None:
+    """
+    None and 'unbounded' submit all items up front on a pool, matching Executor.map(..., buffersize=None).
+    Empty input works without needing max(len(items), 1), and closing early still cancels queued work.
+    """
+    with _CountingExecutor(max_workers=2) as executor:
+        it = map_results(str, range(10), executor=executor, buffersize=buffersize)
+        assert next(it) == '0'
+        assert executor.submitted == 10
+        assert [next(it) for _ in range(9)] == [str(i) for i in range(1, 10)]
+
+    with _CountingExecutor(max_workers=2) as executor:
+        assert results(map_results(str, [], executor=executor, buffersize=buffersize)) == []
+        assert executor.submitted == 0
+
+    started: list[int] = []
+    release = threading.Event()
+
+    def work(x: int) -> int:
+        started.append(x)
+        if x > 0:
+            release.wait()
+        return x
+
+    with ThreadPoolExecutor(max_workers=1) as cancel_executor:
+        try:
+            it_cancel = map_results(work, range(20), executor=cancel_executor, buffersize=buffersize)
+            assert next(it_cancel) == 0
+            it_cancel.close()
+        finally:
+            release.set()
+    assert started in ([0], [0, 1]), started
+
+
+@pytest.mark.parametrize('kind', ['synchronous', 'threads'])
+@pytest.mark.parametrize('buffersize', [0, -1, True, False, 'all', ''])
+def test_invalid_buffersize(kind: str, buffersize: Any) -> None:
+    """
+    Invalid buffersize values fail in both serial and parallel modes, rather than being hidden by the serial cap.
+    """
+    executor = _make_executor(kind)
+    try:
+        with pytest.raises(AssertionError):
+            results(map_results(str, range(3), executor=executor, buffersize=buffersize))
+    finally:
+        if executor is not None:
+            executor.shutdown()
 
 
 def test_default_buffersize(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -147,6 +200,8 @@ def test_unknown_executor_needs_explicit_buffersize() -> None:
     with pytest.raises(AssertionError, match='pass buffersize explicitly'):
         results(map_results(str, range(3), executor=executor))
     assert results(map_results(str, range(3), executor=executor, buffersize=2)) == ['0', '1', '2']
+    assert results(map_results(str, range(3), executor=executor, buffersize=None)) == ['0', '1', '2']
+    assert results(map_results(str, range(3), executor=executor, buffersize='unbounded')) == ['0', '1', '2']
 
 
 def test_closing_early_cancels_queued_work() -> None:

@@ -8,9 +8,11 @@ from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator
 from concurrent.futures import Executor, Future
 from contextlib import AbstractContextManager
-from typing import override
+from typing import Literal, override
 
 from .shared import default_executor
+
+type BufferSize = int | Literal['auto', 'unbounded'] | None
 
 
 def default_buffersize(executor: Executor) -> int:
@@ -34,12 +36,37 @@ def default_buffersize(executor: Executor) -> int:
     return max(1, 2 * workers)
 
 
+def _resolve_buffersize(buffersize: BufferSize, *, executor: Executor) -> int | None:
+    """
+    Turns buffersize into a positive int limit, or None for unbounded read-ahead.
+    Validates buffersize before capping serial executors to 1,
+      so invalid values fail consistently whether running serially or on a pool.
+    """
+    resolved: int | None
+    match buffersize:
+        case 'auto':
+            resolved = default_buffersize(executor)
+        case None | 'unbounded':
+            resolved = None
+        case int() if not isinstance(buffersize, bool):
+            assert buffersize > 0, buffersize
+            resolved = buffersize
+        case _:
+            raise AssertionError(f"buffersize must be a positive int, 'auto', 'unbounded' or None, got {buffersize!r}")
+
+    # When running serially, submit() finishes each item before returning,
+    #   so read-ahead can't overlap work and only wastes it if the consumer stops early.
+    if getattr(executor, '_max_workers', None) == 0:
+        return 1
+    return resolved
+
+
 def map_results[T, R](
     fn: Callable[[T], R],
     items: Iterable[T],
     *,
     executor: Executor | None = None,
-    buffersize: int | None = None,
+    buffersize: BufferSize = 'auto',
 ) -> MapResults[R | Exception]:
     """
     Yields fn(item) for each item, in input order.
@@ -50,7 +77,11 @@ def map_results[T, R](
       None means default_executor(), looked up when iteration starts rather than when map_results() is called,
         so the shared pool isn't created unless something actually iterates.
     buffersize: how many items may be submitted ahead of the consumer, which bounds memory if the consumer is slow.
-      None means default_buffersize(executor).
+      'auto' (default) means default_buffersize(executor): twice the executor's workers, or 1 when running serially.
+      None or 'unbounded' submits all items up front (matching Executor.map(..., buffersize=None)),
+        which helps when item costs are heavily skewed and results are small.
+      When running serially, read-ahead is always capped at 1,
+        so a large or unbounded buffersize doesn't run ahead before the first yield.
 
     Closing the iterator early cancels the work that hasn't started yet.
     That also happens once it's garbage collected, e.g. right after breaking out of `for ... in map_results(...)`,
@@ -100,7 +131,7 @@ def _map_results[T, R](
     items: Iterable[T],
     *,
     executor: Executor | None = None,
-    buffersize: int | None = None,
+    buffersize: BufferSize = 'auto',
 ) -> Generator[R | Exception, None, None]:
     """
     The generator behind map_results(), see there.
@@ -108,9 +139,7 @@ def _map_results[T, R](
     if executor is None:
         executor = default_executor()
 
-    if buffersize is None:
-        buffersize = default_buffersize(executor)
-    assert buffersize > 0, buffersize
+    limit = _resolve_buffersize(buffersize, executor=executor)
 
     # NOTE: this is roughly Executor.map(fn, items, buffersize=...), which doesn't fit here because:
     # - it stops at the first error, whereas here errors are returned and later items carry on
@@ -128,7 +157,7 @@ def _map_results[T, R](
     try:
         for item in items:
             pending.append(executor.submit(fn, item))
-            if len(pending) >= buffersize:
+            if limit is not None and len(pending) >= limit:
                 yield pop_oldest()
         while len(pending) > 0:
             yield pop_oldest()

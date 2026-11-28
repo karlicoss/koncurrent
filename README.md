@@ -31,7 +31,7 @@ class DAL:
     def __init__(self, paths: list[Path]) -> None:
         self.paths = paths
         self.executor: Executor | None = None  # None: koncurrent's default, looked up when iteration starts
-        self.buffersize: int | None = None  # None: twice the executor's number of workers, or 1 when running serially
+        self.buffersize: koncurrent.BufferSize = 'auto'  # 'auto': 2 * workers; None/'unbounded': submit all
 
     def items(self) -> Iterator[dict | Exception]:
         with koncurrent.map_results(_parse, self.paths, executor=self.executor, buffersize=self.buffersize) as results:
@@ -49,7 +49,13 @@ For a one-shot iterator, `itertools.tee(items)` gives a copy to zip with,
 If the function raises an `Exception` for some item, the exception takes the place of the result,
   and later items are still processed.
 Other exceptions (e.g. `KeyboardInterrupt`) and errors from iterating the items propagate, and end the map.
-At most `buffersize` items are submitted ahead of the consumer, so a slow consumer doesn't pile up results in memory.
+By default (`buffersize='auto'`), at most `2 * workers` items are submitted ahead of the consumer,
+  so a slow consumer doesn't pile up results in memory.
+Because results come out in input order, one slow item at the head can leave the other workers idle once the buffer is full;
+  for workloads with uneven item costs and small results, pass `buffersize='unbounded'` (or `None`, matching `Executor.map()`).
+When running serially, read-ahead is always capped at 1 regardless of `buffersize`,
+  so a large or unbounded buffer doesn't run ahead before the first result is yielded.
+See [doc/DESIGN.md](doc/DESIGN.md) for the rationale behind the `buffersize` defaults and semantics.
 Closing the iterator early, e.g. by breaking out of `for ... in map_results(...)`,
   cancels the work that hasn't started yet.
 It's also a context manager that closes it on exit, like `os.scandir()`, as in the example above.

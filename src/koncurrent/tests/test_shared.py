@@ -70,11 +70,27 @@ def test_captured_shared_executor_runs_inline_in_workers(monkeypatch: pytest.Mon
     use_thread_pool(monkeypatch, workers=2)
     executor = default_executor()
 
-    def use_captured(_: int) -> tuple[str, str]:
-        return threading.current_thread().name, executor.submit(thread_name, None).result()
+    def use_captured(_: int) -> tuple[str, str, int, list[int]]:
+        calls: list[int] = []
 
-    [(name, inner)] = results(map_results(use_captured, [0]))
+        def work(x: int) -> int:
+            calls.append(x)
+            return x
+
+        with map_results(work, range(5), executor=executor, buffersize='unbounded') as nested:
+            assert next(nested) == 0
+            calls_after_first = list(calls)
+        return (
+            threading.current_thread().name,
+            executor.submit(thread_name, None).result(),
+            default_buffersize(executor),
+            calls_after_first,
+        )
+
+    [(name, inner, nested_default_buffersize, calls_after_first)] = results(map_results(use_captured, [0]))
     assert inner == name
+    assert nested_default_buffersize == 1
+    assert calls_after_first == [0]
 
 
 @pytest.mark.parametrize('start', ['copied context', 'plain thread'])
@@ -240,6 +256,15 @@ def test_configure_synchronous(monkeypatch: pytest.MonkeyPatch, env_workers: str
         monkeypatch.setenv(WORKERS_ENV_VAR, env_workers)
     assert results(map_results(thread_name, range(2))) == [threading.current_thread().name] * 2
     assert default_buffersize(default_executor()) == 1
+    calls: list[int] = []
+
+    def work(x: int) -> int:
+        calls.append(x)
+        return x
+
+    with map_results(work, range(5), buffersize='unbounded') as it:
+        assert next(it) == 0
+        assert calls == [0]
     # its initializer never ran, so this thread isn't mistaken for one of the pool's workers
     assert not shared._in_worker.get()
 
